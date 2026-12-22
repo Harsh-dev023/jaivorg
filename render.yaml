@@ -1,0 +1,125 @@
+# Render Blueprint: Dashboard → New → Blueprint → pick this repository.
+# Creates the API, a Celery worker (with the beat scheduler), MySQL 8.4 on a disk, and Redis.
+# Region: Singapore (closest to Kerala). Values marked `sync: false` are asked for on first deploy.
+
+envVarGroups:
+  - name: jaivorg-settings
+    envVars:
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: JWT_SIGNING_KEY
+        generateValue: true
+      - key: DJANGO_DEBUG
+        value: "0"
+      - key: DB_NAME
+        value: jaivorg
+      - key: DB_USER
+        value: jaivorg
+      - key: DB_PORT
+        value: "3306"
+      - key: S3_REGION
+        value: auto
+      - key: S3_BUCKET
+        value: jaivorg-media
+      - key: FCM_ENABLED
+        value: "0"
+      - key: JAIVORG_WEBSITE_URL
+        value: https://www.jaivorg.com
+      - key: JAIVORG_YOUTUBE_URL
+        value: https://www.youtube.com/@jaivorg
+      - key: JAIVORG_WHATSAPP_URL
+        value: https://chat.whatsapp.com/
+
+services:
+  - type: web
+    name: jaivorg-api
+    runtime: docker
+    region: singapore
+    plan: starter
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    dockerCommand: /app/entrypoint.sh gunicorn jaivorg.wsgi:application --bind 0.0.0.0:8000 --workers 2 --timeout 60
+    healthCheckPath: /health/
+    envVars:
+      - fromGroup: jaivorg-settings
+      - key: PORT
+        value: "8000"
+      - key: RUN_MIGRATIONS
+        value: "1"
+      - key: DB_HOST
+        fromService: { type: pserv, name: jaivorg-mysql, property: host }
+      - key: DB_PASSWORD
+        fromService: { type: pserv, name: jaivorg-mysql, envVarKey: MYSQL_PASSWORD }
+      - key: REDIS_URL
+        fromService: { type: keyvalue, name: jaivorg-redis, property: connectionString }
+      # Cloudflare R2 (or AWS S3) for photos, sketches and exports
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_PUBLIC_ENDPOINT_URL
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      # The Netlify site address, e.g. https://jaivorg.netlify.app (comma-separate several)
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      # First super admin, created on deploy if the phone number is not registered yet
+      - key: SUPERADMIN_PHONE
+        sync: false
+      - key: SUPERADMIN_PASSWORD
+        sync: false
+
+  - type: worker
+    name: jaivorg-worker
+    runtime: docker
+    region: singapore
+    plan: starter
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    # -B runs the daily alert scheduler inside this single worker (keep exactly one instance)
+    dockerCommand: /app/entrypoint.sh celery -A jaivorg worker -B -l info --concurrency 2 --schedule /tmp/celerybeat-schedule
+    envVars:
+      - fromGroup: jaivorg-settings
+      - key: DB_HOST
+        fromService: { type: pserv, name: jaivorg-mysql, property: host }
+      - key: DB_PASSWORD
+        fromService: { type: pserv, name: jaivorg-mysql, envVarKey: MYSQL_PASSWORD }
+      - key: REDIS_URL
+        fromService: { type: keyvalue, name: jaivorg-redis, property: connectionString }
+      - key: S3_ENDPOINT_URL
+        fromService: { type: web, name: jaivorg-api, envVarKey: S3_ENDPOINT_URL }
+      - key: S3_PUBLIC_ENDPOINT_URL
+        fromService: { type: web, name: jaivorg-api, envVarKey: S3_PUBLIC_ENDPOINT_URL }
+      - key: S3_ACCESS_KEY_ID
+        fromService: { type: web, name: jaivorg-api, envVarKey: S3_ACCESS_KEY_ID }
+      - key: S3_SECRET_ACCESS_KEY
+        fromService: { type: web, name: jaivorg-api, envVarKey: S3_SECRET_ACCESS_KEY }
+
+  - type: pserv
+    name: jaivorg-mysql
+    runtime: docker
+    region: singapore
+    plan: starter
+    dockerfilePath: ./docker/mysql/Dockerfile
+    dockerContext: ./docker/mysql
+    disk:
+      name: mysql-data
+      mountPath: /var/lib/mysql-disk
+      sizeGB: 10
+    envVars:
+      - key: MYSQL_DATABASE
+        value: jaivorg
+      - key: MYSQL_USER
+        value: jaivorg
+      - key: MYSQL_PASSWORD
+        generateValue: true
+      - key: MYSQL_ROOT_PASSWORD
+        generateValue: true
+
+  - type: keyvalue
+    name: jaivorg-redis
+    region: singapore
+    plan: free
+    maxmemoryPolicy: noeviction
+    ipAllowList: []   # reachable only from these services
